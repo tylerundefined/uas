@@ -1,8 +1,13 @@
-// Package homebrew fetches command-line tools from Homebrew's core formulae.
+// Package homebrew fetches apps from Homebrew's core formulae and casks.
 //
 // Homebrew's formula API has no notion of "app" versus "library", so the fetcher keeps formulae that people
 // install on purpose: those with a Linux bottle and at least MinInstalls installs-on-request in the past year
 // (from Homebrew's public analytics). Keg-only, deprecated and disabled formulae are skipped.
+//
+// Casks are prebuilt apps from their developers. Most are macOS-only; the fetcher keeps those that support
+// this architecture's Linux and install a command (a binary or command wrapper) or an AppImage, with at least
+// MinInstalls installs in the past year. Font casks are left out: fonts come from the font sources. A cask's
+// listing ref and package are "cask/<token>", so they never collide with a formula of the same name.
 package homebrew
 
 import (
@@ -14,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -23,14 +29,19 @@ import (
 
 // API endpoints.
 const (
-	FormulaURL   = "https://formulae.brew.sh/api/formula.json"
-	AnalyticsURL = "https://formulae.brew.sh/api/analytics/install-on-request/365d.json"
+	FormulaURL       = "https://formulae.brew.sh/api/formula.json"
+	AnalyticsURL     = "https://formulae.brew.sh/api/analytics/install-on-request/365d.json"
+	CaskURL          = "https://formulae.brew.sh/api/cask.json"
+	CaskAnalyticsURL = "https://formulae.brew.sh/api/analytics/cask-install/365d.json"
 )
 
-// DefaultMinInstalls keeps about 2,700 formulae as of late 2026.
+// CaskPrefix starts the listing ref and package of a cask: "cask/codex".
+const CaskPrefix = "cask/"
+
+// DefaultMinInstalls keeps about 2,700 formulae and 190 casks as of late 2026.
 const DefaultMinInstalls = 1000
 
-// Fetcher reads Homebrew's formula API and analytics.
+// Fetcher reads Homebrew's formula and cask APIs and analytics.
 type Fetcher struct {
 	Client      *http.Client
 	CacheDir    string
@@ -55,20 +66,45 @@ func (f *Fetcher) Fetch(ctx context.Context) ([]catalog.Listing, error) {
 	if err != nil {
 		return nil, fmt.Errorf("homebrew: %w", err)
 	}
-	installs, err := readAnalytics(analyticsPath)
+	caskPath, err := fetch.Get(ctx, f.Client, CaskURL, f.CacheDir)
 	if err != nil {
 		return nil, fmt.Errorf("homebrew: %w", err)
+	}
+	caskAnalyticsPath, err := fetch.Get(ctx, f.Client, CaskAnalyticsURL, f.CacheDir)
+	if err != nil {
+		return nil, fmt.Errorf("homebrew: %w", err)
+	}
+	installs, err := readAnalytics(analyticsPath, "formula")
+	if err != nil {
+		return nil, fmt.Errorf("homebrew: %w", err)
+	}
+	caskInstalls, err := readAnalytics(caskAnalyticsPath, "cask")
+	if err != nil {
+		return nil, fmt.Errorf("homebrew: %w", err)
+	}
+	minInstalls := f.MinInstalls
+	if minInstalls <= 0 {
+		minInstalls = DefaultMinInstalls
 	}
 	r, err := os.Open(formulaPath)
 	if err != nil {
 		return nil, err
 	}
 	defer r.Close()
-	minInstalls := f.MinInstalls
-	if minInstalls <= 0 {
-		minInstalls = DefaultMinInstalls
+	listings, err := Parse(r, installs, bottle, minInstalls)
+	if err != nil {
+		return nil, err
 	}
-	return Parse(r, installs, bottle, minInstalls)
+	cr, err := os.Open(caskPath)
+	if err != nil {
+		return nil, err
+	}
+	defer cr.Close()
+	casks, err := ParseCasks(cr, caskInstalls, bottle, minInstalls)
+	if err != nil {
+		return nil, err
+	}
+	return append(listings, casks...), nil
 }
 
 type formula struct {
@@ -133,6 +169,123 @@ func Parse(r io.Reader, installs map[string]int, bottleTag string, minInstalls i
 	return listings, nil
 }
 
+type cask struct {
+	Token     string     `json:"token"`
+	Tap       string     `json:"tap"`
+	Name      []string   `json:"name"`
+	Desc      string     `json:"desc"`
+	Homepage  string     `json:"homepage"`
+	URL       string     `json:"url"`
+	Version   string     `json:"version"`
+	Artifacts []artifact `json:"artifacts"`
+	// Variations override fields for one platform, such as "x86_64_linux": its download and, when they
+	// differ from macOS's, its artifacts.
+	Variations map[string]struct {
+		URL       string     `json:"url"`
+		Artifacts []artifact `json:"artifacts"`
+	} `json:"variations"`
+	SupportedPlatforms []string `json:"supported_platforms"`
+	Deprecated         bool     `json:"deprecated"`
+	Disabled           bool     `json:"disabled"`
+}
+
+// An artifact is one thing a cask installs, keyed by its kind: {"binary": [...]}, {"app_image": [...]}.
+type artifact map[string]json.RawMessage
+
+// ParseCasks turns the cask API's JSON into listings, keeping popular casks that support platform (such as
+// "x86_64_linux") and install a command or an AppImage there.
+func ParseCasks(r io.Reader, installs map[string]int, platform string, minInstalls int) ([]catalog.Listing, error) {
+	var casks []cask
+	if err := json.NewDecoder(r).Decode(&casks); err != nil {
+		return nil, fmt.Errorf("homebrew: cask.json: %w", err)
+	}
+	var listings []catalog.Listing
+	for _, c := range casks {
+		n := installs[c.Token]
+		if c.Deprecated || c.Disabled || n < minInstalls || c.Tap != "homebrew/cask" ||
+			!formulaName.MatchString(c.Token) || !slices.Contains(c.SupportedPlatforms, platform) {
+			continue
+		}
+		arts, url := c.Artifacts, c.URL
+		if v, ok := c.Variations[platform]; ok {
+			if v.Artifacts != nil {
+				arts = v.Artifacts
+			}
+			if v.URL != "" {
+				url = v.URL
+			}
+		}
+		kind, ok := caskKind(arts)
+		if !ok {
+			continue
+		}
+		name := c.Token
+		if len(c.Name) > 0 && strings.TrimSpace(c.Name[0]) != "" {
+			name = strings.TrimSpace(c.Name[0])
+		}
+		vcs := homeRepo(c.Homepage)
+		if vcs == "" {
+			vcs = releaseRepo(url)
+		}
+		listings = append(listings, catalog.Listing{
+			Source:   catalog.SourceHomebrew,
+			Ref:      CaskPrefix + c.Token,
+			Kind:     kind,
+			Name:     name,
+			Summary:  c.Desc,
+			Homepage: c.Homepage,
+			VCSURL:   vcs,
+			Version:  c.Version,
+			Package:  CaskPrefix + c.Token,
+			Installs: n,
+		})
+	}
+	return listings, nil
+}
+
+// caskKind says what a cask's artifacts install: an AppImage is a desktop app, a binary or command wrapper a
+// console app. Anything else (fonts, installer scripts, macOS bundles) is not listed.
+func caskKind(arts []artifact) (catalog.Kind, bool) {
+	var console bool
+	for _, a := range arts {
+		switch {
+		case a["font"] != nil:
+			return "", false
+		case a["app_image"] != nil:
+			return catalog.KindDesktopApp, true
+		case a["binary"] != nil, a["command_wrapper"] != nil:
+			console = true
+		}
+	}
+	if console {
+		return catalog.KindConsoleApp, true
+	}
+	return "", false
+}
+
+// homeRepo returns a homepage that is a repo on a known code forge ("https://github.com/openai/codex"), or "".
+func homeRepo(home string) string {
+	u := repoURL(home)
+	if u == "" || strings.Count(strings.TrimPrefix(u, "https://"), "/") != 2 {
+		return ""
+	}
+	return u
+}
+
+// releaseRepo returns the repo of a GitHub release download URL
+// ("https://github.com/owner/repo/releases/download/v1/file"), or "".
+func releaseRepo(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host != "github.com" {
+		return ""
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) < 4 || parts[2] != "releases" || parts[3] != "download" {
+		return ""
+	}
+	return "https://github.com/" + parts[0] + "/" + parts[1]
+}
+
 // repoURL turns a git clone URL on a known forge into its web address.
 func repoURL(clone string) string {
 	u, err := url.Parse(clone)
@@ -146,28 +299,29 @@ func repoURL(clone string) string {
 	return ""
 }
 
-func readAnalytics(path string) (map[string]int, error) {
+// readAnalytics reads an analytics file into install counts by name. key is the field items name their
+// formula or cask by: "formula" or "cask".
+func readAnalytics(path, key string) (map[string]int, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
 	var a struct {
-		Items []struct {
-			Formula string `json:"formula"`
-			Count   string `json:"count"`
-		} `json:"items"`
+		Items []map[string]any `json:"items"`
 	}
 	if err := json.Unmarshal(b, &a); err != nil {
 		return nil, fmt.Errorf("analytics: %w", err)
 	}
 	installs := make(map[string]int, len(a.Items))
 	for _, it := range a.Items {
+		item, _ := it[key].(string)
+		count, _ := it["count"].(string)
 		// Counts are formatted like "3,090,775". Entries such as "htop --HEAD" count toward the formula.
-		n, err := strconv.Atoi(strings.ReplaceAll(it.Count, ",", ""))
-		if err != nil {
+		n, err := strconv.Atoi(strings.ReplaceAll(count, ",", ""))
+		if err != nil || item == "" {
 			continue
 		}
-		name, _, _ := strings.Cut(it.Formula, " ")
+		name, _, _ := strings.Cut(item, " ")
 		installs[name] += n
 	}
 	return installs, nil

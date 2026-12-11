@@ -74,6 +74,10 @@ All endpoints below need confirming during the first spike.
   Linux bottle and at least 1,000 installs-on-request a year (about 2,500), which drops most libraries;
   keg-only, deprecated and disabled formulae are skipped. The install count is stored on the listing for
   search ranking later.
+  Casks come from the cask API and cask-install analytics: those that support the architecture's Linux,
+  install a binary, command wrapper or AppImage there, and have at least 1,000 installs a year (about 190).
+  Font casks are skipped. A cask's ref and package are `cask/<token>`, so a formula and a cask with the same
+  name never collide.
 - **GitHub:** GraphQL searches (repos mentioning AppImage in their README, sliced by stars to stay under the
   1,000-result cap, plus the `appimage` and `linux-app` topics). Each search page also reads the repo's latest
   release with its files and the dates of recent releases. Asking for files of several releases per repo
@@ -394,7 +398,7 @@ type Backend interface {
   `--filesystem`/`--nofilesystem` and so on), which applies in every installation and needs no password; Reset
   runs `flatpak override --user --reset`. These are the files Flatseal edits, so the two agree. Access that
   comes with a broader one (Downloads with the home folder) is shown on but can't be switched off alone.
-- **homebrew:** Calls `brew` and reads its JSON output.
+- **homebrew:** Calls `brew` and reads its JSON output; `cask/<token>` packages use `--cask`, the rest `--formula`.
 - **github:** Downloads the AppImage, checks its size and the SHA-256 GitHub publishes (no checksum, no
   install), and saves it as `~/.local/share/uas/appimages/<owner>__<repo>.AppImage`. The `.desktop` file and
   icon are read from the squashfs image inside it (`internal/client/appimage`), without running it, and a
