@@ -4,6 +4,7 @@ package recommend
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/tyler-builds/uas/internal/catalog"
 )
@@ -140,7 +141,13 @@ func Traits(l catalog.Listing, sys System) []string {
 			"Flatpak checks every download against the repository's signing key",
 			"Runs in a sandbox, with the permissions it declares", "Installs and updates without a restart")
 	case catalog.SourceHomebrew:
-		t = append(t, "Built by Homebrew from a formula its maintainers review",
+		if strings.HasPrefix(l.Ref, "cask/") {
+			t = append(t, "The developer's own build, downloaded by a Homebrew cask its maintainers review "+
+				"and checked against the cask's checksum")
+		} else {
+			t = append(t, "Built by Homebrew from a formula its maintainers review")
+		}
+		t = append(t,
 			"Installs for your user only, without a restart or changes to the system",
 			"Not sandboxed")
 	case catalog.SourceSnap:

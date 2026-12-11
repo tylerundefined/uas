@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tyler-builds/jamb/access"
 	"github.com/tyler-builds/jamb/ui/uitest"
@@ -17,14 +18,17 @@ import (
 func linkApp(t *testing.T) (*App, *fakeBackend) {
 	t.Helper()
 	a, _, gh := testApp(t)
+	// Dates relative to today, so the repo stays a "New project" (under 30 days old).
+	created := time.Now().AddDate(0, 0, -10).UTC().Format(time.RFC3339)
+	published := time.Now().AddDate(0, 0, -5).UTC().Format(time.RFC3339)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/repos/small/new":
 			w.Write([]byte(`{"full_name": "small/new", "name": "new", "description": "Brand new",
-				"html_url": "https://github.com/small/new", "created_at": "2026-11-01T00:00:00Z",
+				"html_url": "https://github.com/small/new", "created_at": "` + created + `",
 				"stargazers_count": 2, "owner": {"login": "small"}}`))
 		case "/repos/small/new/releases":
-			w.Write([]byte(`[{"tag_name": "v0.1", "published_at": "2026-11-05T00:00:00Z", "assets": [
+			w.Write([]byte(`[{"tag_name": "v0.1", "published_at": "` + published + `", "assets": [
 				{"name": "new-x86_64.AppImage", "size": 3, "digest": "sha256:` + strings.Repeat("e", 64) + `",
 				 "browser_download_url": "https://github.com/small/new/releases/download/v0.1/new-x86_64.AppImage"}]}]`))
 		default:
